@@ -87,6 +87,9 @@ become available. It:
 
 - creates an Authentik forward-auth provider/application when a bootstrap
   token is generated
+- creates separate Authentik forward-auth providers and applications for
+  Prowlarr, Sonarr, Radarr, Bazarr, qBittorrent, and Dispatcharr
+- attaches the per-app providers to the embedded Authentik outpost
 - optionally creates a Discord OAuth source from `DISCORD_CLIENT_ID` and
   `DISCORD_CLIENT_SECRET`
 - creates Sonarr/Radarr `/data/media` root folders

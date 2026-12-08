@@ -204,6 +204,84 @@ def configure_authentik():
         else:
             print("Authentik Arr application: already configured")
 
+        per_app_services = (
+            ("Prowlarr", "prowlarr", "http://prowlarr:9696"),
+            ("Sonarr", "sonarr", "http://sonarr:8989"),
+            ("Radarr", "radarr", "http://radarr:7878"),
+            ("Bazarr", "bazarr", "http://bazarr:6767"),
+            ("qBittorrent", "qbittorrent", "http://gluetun:8080"),
+            ("Dispatcharr", "dispatch", "http://dispatcharr-web:9191"),
+        )
+        providers = request_json("GET", f"{base_url}/api/v3/providers/proxy/", headers=authentik_headers())
+        provider_items = providers.get("results", providers)
+
+        for display_name, slug, internal_host in per_app_services:
+            provider_name = f"{display_name} Forward Auth"
+            provider = next((item for item in provider_items if item.get("name") == provider_name), None)
+            if provider is None:
+                provider = request_json(
+                    "POST",
+                    f"{base_url}/api/v3/providers/proxy/",
+                    {
+                        "name": provider_name,
+                        "authorization_flow": authorization_flow,
+                        "invalidation_flow": invalidation_flow,
+                        "mode": "forward_single",
+                        "external_host": f"https://{slug}.{DOMAIN}",
+                        "internal_host": internal_host,
+                        "internal_host_ssl_validation": False,
+                        "cookie_domain": DOMAIN if DOMAIN != "localhost" else "localhost",
+                        "skip_path_regex": "",
+                    },
+                    authentik_headers(),
+                )
+                provider_items.append(provider)
+                print(f"Authentik {display_name} provider: configured")
+            else:
+                print(f"Authentik {display_name} provider: already configured")
+
+            applications = request_json("GET", f"{base_url}/api/v3/core/applications/", headers=authentik_headers())
+            application_items = applications.get("results", applications)
+            if not any(item.get("slug") == slug for item in application_items):
+                request_json(
+                    "POST",
+                    f"{base_url}/api/v3/core/applications/",
+                    {
+                        "name": display_name,
+                        "slug": slug,
+                        "provider": provider["pk"],
+                        "meta_launch_url": f"https://{slug}.{DOMAIN}",
+                    },
+                    authentik_headers(),
+                )
+                print(f"Authentik {display_name} application: configured")
+            else:
+                print(f"Authentik {display_name} application: already configured")
+
+        outposts = request_json("GET", f"{base_url}/api/v3/outposts/instances/", headers=authentik_headers())
+        outpost_items = outposts.get("results", outposts)
+        embedded = next(
+            (
+                item
+                for item in outpost_items
+                if item.get("managed") == "goauthentik.io/outposts/embedded"
+                or "Embedded" in item.get("name", "")
+            ),
+            None,
+        )
+        if embedded is not None:
+            provider_ids = {item["pk"] for item in provider_items if item.get("pk")}
+            provider_ids.add(provider["pk"])
+            request_json(
+                "PATCH",
+                f"{base_url}/api/v3/outposts/instances/{embedded['pk']}/",
+                {"providers": list(provider_ids)},
+                authentik_headers(),
+            )
+            print("Authentik embedded outpost: per-app providers attached")
+        else:
+            print("Authentik embedded outpost: not found")
+
         outposts = request_json("GET", f"{base_url}/api/v3/outposts/instances/", headers=authentik_headers())
         outpost_items = outposts.get("results", outposts)
         embedded = next((item for item in outpost_items if item.get("managed") == "goauthentik.io/outposts/embedded" or "Embedded" in item.get("name", "")), None)

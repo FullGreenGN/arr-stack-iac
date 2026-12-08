@@ -196,7 +196,7 @@ def configure_authentik():
                     "name": "Arr Stack",
                     "slug": "arr-stack",
                     "provider": provider["pk"],
-                    "meta_launch_url": f"https://sonarr.{DOMAIN}",
+                    "meta_launch_url": "",
                 },
                 authentik_headers(),
             )

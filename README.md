@@ -106,6 +106,33 @@ The Discord OAuth redirect URL is
 `https://auth.<DOMAIN>/source/oauth/callback/discord/`. With `DOMAIN=localhost`,
 use `https://auth.localhost/source/oauth/callback/discord/`.
 
+## Abyss theme for Jellyfin
+
+This uses the third-party [MIT-licensed Abyss theme](https://github.com/AumGupta/abyss-jellyfin).
+When Jellyfin is selected, the container startup script installs the Spotlight
+files from the pinned Abyss release (`ABYSS_VERSION`, currently `v1.2.3`) and
+reapplies its loader after Jellyfin image updates. Downloaded files are cached
+in the persistent Jellyfin config volume; if a download fails, the container
+can still start and the startup log reports the issue. The CSS itself is
+loaded in the browser from the pinned release via jsDelivr.
+
+The CSS and display preferences require an existing Jellyfin administrator.
+After completing Jellyfin's first-run setup, set
+`JELLYFIN_ADMIN_USERNAME` and `JELLYFIN_ADMIN_PASSWORD` in the git-ignored
+`.env`, then run:
+
+```sh
+make bootstrap
+```
+
+Bootstrap adds a marked Abyss CSS import while preserving other custom CSS, and
+sets Dark mode and the recommended home-section order for that configured
+account only. If either credential is blank, these API changes are skipped;
+configure both values and rerun `make bootstrap`. The admin password is passed
+to the temporary bootstrap container, so keep `.env` private and restrict
+access to the Docker host. Updating `ABYSS_VERSION` lets you pin a later
+upstream release.
+
 ## Tailscale and your domain
 
 The Tailscale service shares Traefik's network namespace and is enabled only
@@ -172,6 +199,12 @@ Jellyfin is the default selection for `make down`; pass
 OpenTofu state is local and git-ignored. `make destroy` removes the persistent
 volumes, including app configuration and Authentik's database; back them up
 first if needed.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for pull request guidance and validation
+steps. Please report security issues privately as described in
+[SECURITY.md](SECURITY.md).
 
 ## Extending to another host
 

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -15,6 +16,9 @@ DISCORD_CLIENT_ID = os.getenv("DISCORD_CLIENT_ID", "")
 DISCORD_CLIENT_SECRET = os.getenv("DISCORD_CLIENT_SECRET", "")
 QBITTORRENT_USERNAME = os.getenv("QBITTORRENT_USERNAME", "admin")
 QBITTORRENT_PASSWORD = os.getenv("QBITTORRENT_PASSWORD", "")
+JELLYFIN_ADMIN_USERNAME = os.getenv("JELLYFIN_ADMIN_USERNAME", "")
+JELLYFIN_ADMIN_PASSWORD = os.getenv("JELLYFIN_ADMIN_PASSWORD", "")
+ABYSS_VERSION = os.getenv("ABYSS_VERSION", "v1.2.3")
 
 
 def request_json(method, url, payload=None, headers=None, timeout=10):
@@ -386,10 +390,112 @@ def configure_dispatcharr():
     wait_http("http://dispatcharr-web:9191/", "Dispatcharr")
 
 
+def abyss_css(custom_css):
+    start = "/* ABYSS THEME START */"
+    end = "/* ABYSS THEME END */"
+    css = re.sub(re.escape(start) + r".*?" + re.escape(end) + r"(?:\r?\n)?", "", custom_css, flags=re.S)
+    legacy_import = (
+        rf"^[ \t]*@import\s+url\([\"']?https://cdn\.jsdelivr\.net/gh/"
+        rf"AumGupta/abyss-jellyfin@[^/\"')]+/abyss\.css[\"']?\);[ \t]*(?:\r?\n)?"
+    )
+    css = re.sub(legacy_import, "", css, flags=re.M | re.I)
+    css = re.sub(
+        r"^[ \t]*/\* Customise Abyss: https://aumgupta\.github\.io/abyss-jellyfin/ \*/[ \t]*(?:\r?\n)?",
+        "",
+        css,
+        flags=re.M,
+    )
+    block = (
+        f"{start}\n"
+        f"@import url('https://cdn.jsdelivr.net/gh/AumGupta/abyss-jellyfin@{ABYSS_VERSION}/abyss.css');\n"
+        "/* Customise Abyss: https://aumgupta.github.io/abyss-jellyfin/ */\n"
+        f"{end}"
+    )
+    return block + ("\n" + css if css else "")
+
+
+def abyss_display_preferences(display_preferences):
+    updated = dict(display_preferences)
+    custom_preferences = dict(updated.get("CustomPrefs") or {})
+    custom_preferences["appTheme"] = "dark"
+    custom_preferences["dashboardTheme"] = "dark"
+    custom_preferences.update(
+        {
+            "homesection0": "resume",
+            "homesection1": "nextup",
+            "homesection2": "smalllibrarytiles",
+            "homesection3": "latestmedia",
+        }
+    )
+    for index in range(4, 10):
+        custom_preferences[f"homesection{index}"] = "none"
+    updated["CustomPrefs"] = custom_preferences
+    return updated
+
+
+def jellyfin_headers(token=None):
+    auth = 'MediaBrowser Client="Arr Stack Bootstrap", Device="Arr Stack", DeviceId="arr-stack-bootstrap", Version="1.0"'
+    if token:
+        auth += f', Token="{token}"'
+    return {"Authorization": auth}
+
+
+def configure_jellyfin():
+    if MEDIA_SERVER != "jellyfin":
+        print("Abyss: Jellyfin is not the selected media server; skipping")
+        return
+    if not JELLYFIN_ADMIN_USERNAME or not JELLYFIN_ADMIN_PASSWORD:
+        print("Abyss: Spotlight runs at Jellyfin startup; CSS and display setup skipped until both JELLYFIN_ADMIN_USERNAME and JELLYFIN_ADMIN_PASSWORD are set. Then run `make bootstrap`.")
+        return
+    if not re.fullmatch(r"v\d+\.\d+\.\d+", ABYSS_VERSION):
+        raise ValueError("ABYSS_VERSION must be a pinned tag in vMAJOR.MINOR.PATCH format")
+
+    base_url = "http://jellyfin:8096"
+    wait_http(f"{base_url}/System/Info/Public", "Jellyfin")
+    authentication = request_json(
+        "POST",
+        f"{base_url}/Users/AuthenticateByName",
+        {"Username": JELLYFIN_ADMIN_USERNAME, "Pw": JELLYFIN_ADMIN_PASSWORD},
+        headers=jellyfin_headers(),
+    )
+    token = authentication.get("AccessToken")
+    user_id = (authentication.get("User") or {}).get("Id")
+    if not token or not user_id:
+        raise RuntimeError("Jellyfin authentication response did not include an access token and user ID")
+    headers = jellyfin_headers(token)
+
+    branding = request_json("GET", f"{base_url}/Branding/Configuration", headers=headers)
+    current_css = branding.get("CustomCss") or ""
+    updated_css = abyss_css(current_css)
+    if updated_css != current_css:
+        request_json(
+            "POST",
+            f"{base_url}/System/Configuration/Branding",
+            {**branding, "CustomCss": updated_css},
+            headers=headers,
+        )
+        print(f"Abyss CSS ({ABYSS_VERSION}): configured")
+    else:
+        print(f"Abyss CSS ({ABYSS_VERSION}): already configured")
+
+    preferences_url = (
+        f"{base_url}/DisplayPreferences/usersettings?"
+        + urllib.parse.urlencode({"userId": user_id, "client": "emby"})
+    )
+    display_preferences = request_json("GET", preferences_url, headers=headers)
+    updated_preferences = abyss_display_preferences(display_preferences)
+    if updated_preferences != display_preferences:
+        request_json("POST", preferences_url, updated_preferences, headers=headers)
+        print(f"Abyss display preferences for {authentication['User'].get('Name', user_id)}: configured")
+    else:
+        print(f"Abyss display preferences for {authentication['User'].get('Name', user_id)}: already configured")
+
+
 def main():
     configure_authentik()
     configure_arr()
     configure_dispatcharr()
+    configure_jellyfin()
 
 
 if __name__ == "__main__":

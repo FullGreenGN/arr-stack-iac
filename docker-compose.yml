@@ -374,8 +374,10 @@ services:
       PUID: ${PUID:-1000}
       PGID: ${PGID:-1000}
       TZ: ${TZ:-Etc/UTC}
+      ABYSS_VERSION: ${ABYSS_VERSION:-v1.2.3}
     volumes:
       - jellyfin-config:/config
+      - ./bootstrap/jellyfin/custom-cont-init.d:/custom-cont-init.d:ro
       - ${MEDIA_ROOT:-./data/media}:/data/media:ro
     restart: unless-stopped
     networks:
@@ -529,6 +531,9 @@ services:
       DISCORD_CLIENT_SECRET: ${DISCORD_CLIENT_SECRET:-}
       QBITTORRENT_USERNAME: ${QBITTORRENT_USERNAME:-admin}
       QBITTORRENT_PASSWORD: ${QBITTORRENT_PASSWORD:-}
+      JELLYFIN_ADMIN_USERNAME: ${JELLYFIN_ADMIN_USERNAME:-}
+      JELLYFIN_ADMIN_PASSWORD: ${JELLYFIN_ADMIN_PASSWORD:-}
+      ABYSS_VERSION: ${ABYSS_VERSION:-v1.2.3}
     volumes:
       - ./bootstrap:/bootstrap:ro
       - prowlarr-config:/config/prowlarr:ro

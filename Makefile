@@ -50,6 +50,9 @@ test:
 	tofu -chdir=$(TOFU_DIR) validate
 	ansible-playbook --syntax-check ansible/site.yml
 	docker compose --env-file .env.example --profile jellyfin --profile plex --profile tailnet config --quiet
+	$(PYTHON) -m py_compile bootstrap/bootstrap.py
+	$(PYTHON) -m unittest discover -s tests
+	bash -n bootstrap/jellyfin/custom-cont-init.d/abyss-spotlight.sh
 
 backup:
 	@mkdir -p arr-backups

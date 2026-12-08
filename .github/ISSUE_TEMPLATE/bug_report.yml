@@ -1,0 +1,49 @@
+name: Bug report
+description: Report a reproducible problem with the stack or its documentation.
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before submitting, check existing issues. Never include `.env` values, credentials, tokens, private keys, or other secrets.
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the issue and the behavior you expected.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the commands or UI steps needed to reproduce this issue.
+      placeholder: |
+        1. Configure ...
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Project revision
+      description: Branch, tag, or commit SHA.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Include OS, Docker Engine/Desktop, OpenTofu, and Ansible versions as applicable.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or screenshots
+      description: Redact hostnames, IP addresses, and all sensitive values before sharing.
+      render: text
+    validations:
+      required: false

@@ -1,0 +1,619 @@
+name: arr-stack
+
+services:
+  socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    environment:
+      CONTAINERS: 1
+      EVENTS: 1
+      INFO: 1
+      NETWORKS: 1
+      PING: 1
+      POST: 0
+      VERSION: 1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    restart: unless-stopped
+    networks:
+      - arr-stack
+
+  traefik:
+    image: traefik:v3.6
+    command:
+      - --api.dashboard=false
+      - --providers.docker=true
+      - --providers.docker.endpoint=tcp://socket-proxy:2375
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=arr-stack
+      - --entrypoints.web.address=:80
+      - --entrypoints.websecure.address=:443
+      - --certificatesresolvers.le.acme.email=${ACME_EMAIL:-admin@example.com}
+      - --certificatesresolvers.le.acme.storage=/letsencrypt/acme.json
+      - --certificatesresolvers.le.acme.dnschallenge.provider=${DNS_PROVIDER:-cloudflare}
+      - --certificatesresolvers.le.acme.dnschallenge.resolvers=1.1.1.1:53,1.0.0.1:53
+    environment:
+      CF_DNS_API_TOKEN: ${CF_DNS_API_TOKEN:-}
+      DOCKER_API_VERSION: "1.44"
+    ports:
+      - "127.0.0.1:8080:80"
+      - "127.0.0.1:443:443"
+    volumes:
+      - traefik-acme:/letsencrypt
+    depends_on:
+      traefik-acme-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    networks:
+      - arr-stack
+
+  traefik-acme-init:
+    image: busybox:latest
+    command: sh -c 'touch /letsencrypt/acme.json && chmod 600 /letsencrypt/acme.json'
+    volumes:
+      - traefik-acme:/letsencrypt
+    restart: "no"
+
+  tailscale:
+    image: tailscale/tailscale:latest
+    profiles:
+      - tailnet
+    network_mode: service:traefik
+    depends_on:
+      - traefik
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY:-}
+      TS_HOSTNAME: ${TS_HOSTNAME:-arr-stack}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_AUTH_ONCE: "true"
+      TS_USERSPACE: "false"
+      TS_EXTRA_ARGS: --accept-dns=false --advertise-tags=tag:arr-stack
+    volumes:
+      - tailscale-state:/var/lib/tailscale
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: authentik
+      POSTGRES_USER: authentik
+      POSTGRES_PASSWORD: ${AUTHENTIK_POSTGRES_PASSWORD:?Set AUTHENTIK_POSTGRES_PASSWORD in .env}
+    volumes:
+      - authentik-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d authentik -U authentik"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - arr-stack
+
+  redis:
+    image: redis:alpine
+    command: --save 60 1 --loglevel warning
+    volumes:
+      - authentik-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - arr-stack
+
+  authentik-server:
+    image: ghcr.io/goauthentik/server:2026.11
+    command: server
+    environment:
+      AUTHENTIK_SECRET_KEY: ${AUTHENTIK_SECRET_KEY:?Set AUTHENTIK_SECRET_KEY in .env}
+      AUTHENTIK_WEB__BASE_URL: https://auth.${DOMAIN:?Set DOMAIN in .env}
+      AUTHENTIK_POSTGRESQL__HOST: postgres
+      AUTHENTIK_POSTGRESQL__USER: authentik
+      AUTHENTIK_POSTGRESQL__NAME: authentik
+      AUTHENTIK_POSTGRESQL__PASSWORD: ${AUTHENTIK_POSTGRES_PASSWORD:?Set AUTHENTIK_POSTGRES_PASSWORD in .env}
+      AUTHENTIK_REDIS__HOST: redis
+      AUTHENTIK_BOOTSTRAP_PASSWORD: ${AUTHENTIK_BOOTSTRAP_PASSWORD:?Set AUTHENTIK_BOOTSTRAP_PASSWORD in .env}
+      AUTHENTIK_BOOTSTRAP_EMAIL: ${AUTHENTIK_BOOTSTRAP_EMAIL:-admin@example.com}
+      AUTHENTIK_BOOTSTRAP_TOKEN: ${AUTHENTIK_BOOTSTRAP_TOKEN:-}
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=arr-stack
+      - traefik.http.services.authentik.loadbalancer.server.port=9000
+      - traefik.http.routers.authentik-http.rule=Host(`auth.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.authentik-http.entrypoints=web
+      - traefik.http.routers.authentik-http.service=authentik
+      - traefik.http.routers.authentik-https.rule=Host(`auth.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.authentik-https.entrypoints=websecure
+      - traefik.http.routers.authentik-https.service=authentik
+      - traefik.http.routers.authentik-https.tls=true
+      - traefik.http.routers.authentik-https.tls.certresolver=le
+      - traefik.http.routers.authentik-outpost-http.rule=Host(`auth.${DOMAIN:?Set DOMAIN in .env}`,`prowlarr.${DOMAIN}`,`sonarr.${DOMAIN}`,`radarr.${DOMAIN}`,`bazarr.${DOMAIN}`,`qbittorrent.${DOMAIN}`,`requests.${DOMAIN}`,`media.${DOMAIN}`) && PathPrefix(`/outpost.goauthentik.io/`)
+      - traefik.http.routers.authentik-outpost-http.entrypoints=web
+      - traefik.http.routers.authentik-outpost-http.priority=1000
+      - traefik.http.routers.authentik-outpost-http.service=authentik
+      - traefik.http.routers.authentik-outpost-https.rule=Host(`auth.${DOMAIN:?Set DOMAIN in .env}`,`prowlarr.${DOMAIN}`,`sonarr.${DOMAIN}`,`radarr.${DOMAIN}`,`bazarr.${DOMAIN}`,`qbittorrent.${DOMAIN}`,`requests.${DOMAIN}`,`media.${DOMAIN}`) && PathPrefix(`/outpost.goauthentik.io/`)
+      - traefik.http.routers.authentik-outpost-https.entrypoints=websecure
+      - traefik.http.routers.authentik-outpost-https.priority=1000
+      - traefik.http.routers.authentik-outpost-https.service=authentik
+      - traefik.http.routers.authentik-outpost-https.tls=true
+      - traefik.http.routers.authentik-outpost-https.tls.certresolver=le
+      - traefik.http.middlewares.authentik.forwardauth.address=http://authentik-server:9000/outpost.goauthentik.io/auth/traefik
+      - traefik.http.middlewares.authentik.forwardauth.trustForwardHeader=true
+      - traefik.http.middlewares.authentik.forwardauth.authResponseHeaders=X-authentik-username,X-authentik-groups,X-authentik-entitlements,X-authentik-email,X-authentik-name,X-authentik-uid
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - authentik-media:/media
+      - authentik-templates:/templates
+    restart: unless-stopped
+    networks:
+      - arr-stack
+
+  authentik-worker:
+    image: ghcr.io/goauthentik/server:2026.11
+    command: worker
+    environment:
+      AUTHENTIK_SECRET_KEY: ${AUTHENTIK_SECRET_KEY:?Set AUTHENTIK_SECRET_KEY in .env}
+      AUTHENTIK_WEB__BASE_URL: https://auth.${DOMAIN:?Set DOMAIN in .env}
+      AUTHENTIK_POSTGRESQL__HOST: postgres
+      AUTHENTIK_POSTGRESQL__USER: authentik
+      AUTHENTIK_POSTGRESQL__NAME: authentik
+      AUTHENTIK_POSTGRESQL__PASSWORD: ${AUTHENTIK_POSTGRES_PASSWORD:?Set AUTHENTIK_POSTGRES_PASSWORD in .env}
+      AUTHENTIK_REDIS__HOST: redis
+      AUTHENTIK_BOOTSTRAP_PASSWORD: ${AUTHENTIK_BOOTSTRAP_PASSWORD:?Set AUTHENTIK_BOOTSTRAP_PASSWORD in .env}
+      AUTHENTIK_BOOTSTRAP_EMAIL: ${AUTHENTIK_BOOTSTRAP_EMAIL:-admin@example.com}
+      AUTHENTIK_BOOTSTRAP_TOKEN: ${AUTHENTIK_BOOTSTRAP_TOKEN:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - authentik-media:/media
+      - authentik-templates:/templates
+    restart: unless-stopped
+    networks:
+      - arr-stack
+
+  gluetun:
+    image: qmcgaw/gluetun:latest
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    environment:
+      VPN_SERVICE_PROVIDER: ${VPN_SERVICE_PROVIDER:-custom}
+      VPN_TYPE: ${VPN_TYPE:-wireguard}
+      WIREGUARD_PRIVATE_KEY: ${WIREGUARD_PRIVATE_KEY:?Set WIREGUARD_PRIVATE_KEY in .env}
+      WIREGUARD_ADDRESSES: ${WIREGUARD_ADDRESSES:?Set WIREGUARD_ADDRESSES in .env}
+      WIREGUARD_ENDPOINT_IP: ${WIREGUARD_ENDPOINT_IP:?Set WIREGUARD_ENDPOINT_IP in .env}
+      WIREGUARD_ENDPOINT_PORT: ${WIREGUARD_ENDPOINT_PORT:-51820}
+      WIREGUARD_PUBLIC_KEY: ${WIREGUARD_PUBLIC_KEY:?Set WIREGUARD_PUBLIC_KEY in .env}
+      WIREGUARD_ALLOWED_IPS: ${WIREGUARD_ALLOWED_IPS:-0.0.0.0/0,::/0}
+      FIREWALL_INPUT_PORTS: 8080
+      TZ: ${TZ:-Etc/UTC}
+    restart: unless-stopped
+    networks:
+      - arr-stack
+    volumes:
+      - gluetun-config:/gluetun
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=arr-stack
+      - traefik.http.services.qbittorrent.loadbalancer.server.port=8080
+      - traefik.http.routers.qbittorrent-http.rule=Host(`qbittorrent.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.qbittorrent-http.entrypoints=web
+      - traefik.http.routers.qbittorrent-http.middlewares=authentik@docker
+      - traefik.http.routers.qbittorrent-http.service=qbittorrent
+      - traefik.http.routers.qbittorrent-https.rule=Host(`qbittorrent.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.qbittorrent-https.entrypoints=websecure
+      - traefik.http.routers.qbittorrent-https.middlewares=authentik@docker
+      - traefik.http.routers.qbittorrent-https.service=qbittorrent
+      - traefik.http.routers.qbittorrent-https.tls=true
+      - traefik.http.routers.qbittorrent-https.tls.certresolver=le
+
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    network_mode: service:gluetun
+    depends_on:
+      - gluetun
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Etc/UTC}
+      WEBUI_PORT: 8080
+      TORRENTING_PORT: 6881
+    volumes:
+      - qbittorrent-config:/config
+      - ${DATA_ROOT:-./data}:/data
+    restart: unless-stopped
+
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Etc/UTC}
+    volumes:
+      - prowlarr-config:/config
+    restart: unless-stopped
+    networks:
+      - arr-stack
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=arr-stack
+      - traefik.http.services.prowlarr.loadbalancer.server.port=9696
+      - traefik.http.routers.prowlarr-http.rule=Host(`prowlarr.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.prowlarr-http.entrypoints=web
+      - traefik.http.routers.prowlarr-http.middlewares=authentik@docker
+      - traefik.http.routers.prowlarr-http.service=prowlarr
+      - traefik.http.routers.prowlarr-https.rule=Host(`prowlarr.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.prowlarr-https.entrypoints=websecure
+      - traefik.http.routers.prowlarr-https.middlewares=authentik@docker
+      - traefik.http.routers.prowlarr-https.service=prowlarr
+      - traefik.http.routers.prowlarr-https.tls=true
+      - traefik.http.routers.prowlarr-https.tls.certresolver=le
+
+  sonarr:
+    image: lscr.io/linuxserver/sonarr:latest
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Etc/UTC}
+    volumes:
+      - sonarr-config:/config
+      - ${DATA_ROOT:-./data}:/data
+    restart: unless-stopped
+    networks:
+      - arr-stack
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=arr-stack
+      - traefik.http.services.sonarr.loadbalancer.server.port=8989
+      - traefik.http.routers.sonarr-http.rule=Host(`sonarr.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.sonarr-http.entrypoints=web
+      - traefik.http.routers.sonarr-http.middlewares=authentik@docker
+      - traefik.http.routers.sonarr-http.service=sonarr
+      - traefik.http.routers.sonarr-https.rule=Host(`sonarr.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.sonarr-https.entrypoints=websecure
+      - traefik.http.routers.sonarr-https.middlewares=authentik@docker
+      - traefik.http.routers.sonarr-https.service=sonarr
+      - traefik.http.routers.sonarr-https.tls=true
+      - traefik.http.routers.sonarr-https.tls.certresolver=le
+
+  radarr:
+    image: lscr.io/linuxserver/radarr:latest
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Etc/UTC}
+    volumes:
+      - radarr-config:/config
+      - ${DATA_ROOT:-./data}:/data
+    restart: unless-stopped
+    networks:
+      - arr-stack
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=arr-stack
+      - traefik.http.services.radarr.loadbalancer.server.port=7878
+      - traefik.http.routers.radarr-http.rule=Host(`radarr.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.radarr-http.entrypoints=web
+      - traefik.http.routers.radarr-http.middlewares=authentik@docker
+      - traefik.http.routers.radarr-http.service=radarr
+      - traefik.http.routers.radarr-https.rule=Host(`radarr.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.radarr-https.entrypoints=websecure
+      - traefik.http.routers.radarr-https.middlewares=authentik@docker
+      - traefik.http.routers.radarr-https.service=radarr
+      - traefik.http.routers.radarr-https.tls=true
+      - traefik.http.routers.radarr-https.tls.certresolver=le
+
+  bazarr:
+    image: lscr.io/linuxserver/bazarr:latest
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Etc/UTC}
+    volumes:
+      - bazarr-config:/config
+      - ${MEDIA_ROOT:-./data/media}:/data/media
+    restart: unless-stopped
+    networks:
+      - arr-stack
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=arr-stack
+      - traefik.http.services.bazarr.loadbalancer.server.port=6767
+      - traefik.http.routers.bazarr-http.rule=Host(`bazarr.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.bazarr-http.entrypoints=web
+      - traefik.http.routers.bazarr-http.middlewares=authentik@docker
+      - traefik.http.routers.bazarr-http.service=bazarr
+      - traefik.http.routers.bazarr-https.rule=Host(`bazarr.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.bazarr-https.entrypoints=websecure
+      - traefik.http.routers.bazarr-https.middlewares=authentik@docker
+      - traefik.http.routers.bazarr-https.service=bazarr
+      - traefik.http.routers.bazarr-https.tls=true
+      - traefik.http.routers.bazarr-https.tls.certresolver=le
+
+  jellyseerr:
+    image: fallenbagel/jellyseerr:latest
+    environment:
+      LOG_LEVEL: info
+      TZ: ${TZ:-Etc/UTC}
+    volumes:
+      - jellyseerr-config:/app/config
+    restart: unless-stopped
+    networks:
+      - arr-stack
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=arr-stack
+      - traefik.http.services.jellyseerr.loadbalancer.server.port=5055
+      - traefik.http.routers.jellyseerr-http.rule=Host(`requests.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.jellyseerr-http.entrypoints=web
+      - traefik.http.routers.jellyseerr-http.service=jellyseerr
+      - traefik.http.routers.jellyseerr-https.rule=Host(`requests.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.jellyseerr-https.entrypoints=websecure
+      - traefik.http.routers.jellyseerr-https.service=jellyseerr
+      - traefik.http.routers.jellyseerr-https.tls=true
+      - traefik.http.routers.jellyseerr-https.tls.certresolver=le
+
+  jellyfin:
+    image: lscr.io/linuxserver/jellyfin:latest
+    profiles:
+      - jellyfin
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Etc/UTC}
+    volumes:
+      - jellyfin-config:/config
+      - ${MEDIA_ROOT:-./data/media}:/data/media:ro
+    restart: unless-stopped
+    networks:
+      - arr-stack
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=arr-stack
+      - traefik.http.services.jellyfin.loadbalancer.server.port=8096
+      - traefik.http.routers.jellyfin-http.rule=Host(`media.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.jellyfin-http.entrypoints=web
+      - traefik.http.routers.jellyfin-http.service=jellyfin
+      - traefik.http.routers.jellyfin-https.rule=Host(`media.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.jellyfin-https.entrypoints=websecure
+      - traefik.http.routers.jellyfin-https.service=jellyfin
+      - traefik.http.routers.jellyfin-https.tls=true
+      - traefik.http.routers.jellyfin-https.tls.certresolver=le
+
+  plex:
+    image: lscr.io/linuxserver/plex:latest
+    profiles:
+      - plex
+    environment:
+      PUID: ${PUID:-1000}
+      PGID: ${PGID:-1000}
+      TZ: ${TZ:-Etc/UTC}
+      VERSION: docker
+    volumes:
+      - plex-config:/config
+      - ${MEDIA_ROOT:-./data/media}:/data/media:ro
+    restart: unless-stopped
+    networks:
+      - arr-stack
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=arr-stack
+      - traefik.http.services.plex.loadbalancer.server.port=32400
+      - traefik.http.routers.plex-http.rule=Host(`media.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.plex-http.entrypoints=web
+      - traefik.http.routers.plex-http.service=plex
+      - traefik.http.routers.plex-https.rule=Host(`media.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.plex-https.entrypoints=websecure
+      - traefik.http.routers.plex-https.service=plex
+      - traefik.http.routers.plex-https.tls=true
+      - traefik.http.routers.plex-https.tls.certresolver=le
+
+  dispatcharr-db:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: dispatcharr
+      POSTGRES_USER: dispatch
+      POSTGRES_PASSWORD: ${DISPATCHARR_POSTGRES_PASSWORD:?Set DISPATCHARR_POSTGRES_PASSWORD in .env}
+    volumes:
+      - dispatcharr-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dispatch -d dispatcharr"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - arr-stack
+
+  dispatcharr-redis:
+    image: redis:alpine
+    volumes:
+      - dispatcharr-redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - arr-stack
+
+  dispatcharr-web:
+    image: ghcr.io/dispatcharr/dispatcharr:latest
+    environment:
+      DISPATCHARR_ENV: modular
+      POSTGRES_HOST: dispatcharr-db
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: dispatcharr
+      POSTGRES_USER: dispatch
+      POSTGRES_PASSWORD: ${DISPATCHARR_POSTGRES_PASSWORD:?Set DISPATCHARR_POSTGRES_PASSWORD in .env}
+      REDIS_HOST: dispatcharr-redis
+      REDIS_PORT: 6379
+      DISPATCHARR_LOG_LEVEL: info
+      DISPATCHARR_TRUSTED_PROXIES: ${DISPATCHARR_TRUSTED_PROXIES:-172.18.0.0/16}
+    volumes:
+      - dispatcharr-data:/data
+    depends_on:
+      dispatcharr-db:
+        condition: service_healthy
+      dispatcharr-redis:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - arr-stack
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=arr-stack
+      - traefik.http.services.dispatcharr.loadbalancer.server.port=9191
+      - traefik.http.routers.dispatcharr-http.rule=Host(`dispatch.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.dispatcharr-http.entrypoints=web
+      - traefik.http.routers.dispatcharr-http.middlewares=authentik@docker
+      - traefik.http.routers.dispatcharr-http.service=dispatcharr
+      - traefik.http.routers.dispatcharr-https.rule=Host(`dispatch.${DOMAIN:?Set DOMAIN in .env}`)
+      - traefik.http.routers.dispatcharr-https.entrypoints=websecure
+      - traefik.http.routers.dispatcharr-https.middlewares=authentik@docker
+      - traefik.http.routers.dispatcharr-https.service=dispatcharr
+      - traefik.http.routers.dispatcharr-https.tls=true
+      - traefik.http.routers.dispatcharr-https.tls.certresolver=le
+
+  dispatcharr-celery:
+    image: ghcr.io/dispatcharr/dispatcharr:latest
+    environment:
+      DISPATCHARR_ENV: modular
+      DISPATCHARR_PORT: 9191
+      DISPATCHARR_WEB_HOST: dispatcharr-web
+      POSTGRES_HOST: dispatcharr-db
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: dispatcharr
+      POSTGRES_USER: dispatch
+      POSTGRES_PASSWORD: ${DISPATCHARR_POSTGRES_PASSWORD:?Set DISPATCHARR_POSTGRES_PASSWORD in .env}
+      REDIS_HOST: dispatcharr-redis
+      REDIS_PORT: 6379
+      DISPATCHARR_LOG_LEVEL: info
+      DJANGO_SETTINGS_MODULE: dispatcharr.settings
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - dispatcharr-data:/data
+    entrypoint: ["/app/docker/entrypoint.celery.sh"]
+    depends_on:
+      dispatcharr-db:
+        condition: service_healthy
+      dispatcharr-redis:
+        condition: service_healthy
+      dispatcharr-web:
+        condition: service_started
+    restart: unless-stopped
+    networks:
+      - arr-stack
+
+  stack-bootstrap:
+    image: python:3.13-alpine
+    environment:
+      DOMAIN: ${DOMAIN:-localhost}
+      MEDIA_SERVER: ${MEDIA_SERVER:-jellyfin}
+      AUTHENTIK_BOOTSTRAP_TOKEN: ${AUTHENTIK_BOOTSTRAP_TOKEN:-}
+      DISCORD_CLIENT_ID: ${DISCORD_CLIENT_ID:-}
+      DISCORD_CLIENT_SECRET: ${DISCORD_CLIENT_SECRET:-}
+      QBITTORRENT_USERNAME: ${QBITTORRENT_USERNAME:-admin}
+      QBITTORRENT_PASSWORD: ${QBITTORRENT_PASSWORD:-}
+    volumes:
+      - ./bootstrap:/bootstrap:ro
+      - prowlarr-config:/config/prowlarr:ro
+      - sonarr-config:/config/sonarr:ro
+      - radarr-config:/config/radarr:ro
+      - bazarr-config:/config/bazarr:ro
+      - jellyseerr-config:/config/jellyseerr:ro
+      - ${DATA_ROOT:-./data}:/data
+    depends_on:
+      authentik-server:
+        condition: service_healthy
+      prowlarr:
+        condition: service_started
+      sonarr:
+        condition: service_started
+      radarr:
+        condition: service_started
+      bazarr:
+        condition: service_started
+      jellyseerr:
+        condition: service_started
+      dispatcharr-web:
+        condition: service_started
+    command: ["python", "/bootstrap/bootstrap.py"]
+    restart: "no"
+    networks:
+      - arr-stack
+
+networks:
+  arr-stack:
+    name: arr-stack
+    external: true
+
+volumes:
+  traefik-acme:
+    name: arr-config-traefik-acme
+    external: true
+  tailscale-state:
+    name: arr-config-tailscale
+    external: true
+  authentik-postgres:
+    name: arr-config-authentik-postgres
+    external: true
+  authentik-redis:
+    name: arr-config-authentik-redis
+    external: true
+  authentik-media:
+    name: arr-config-authentik-media
+    external: true
+  authentik-templates:
+    name: arr-config-authentik-templates
+    external: true
+  gluetun-config:
+    name: arr-config-gluetun
+    external: true
+  qbittorrent-config:
+    name: arr-config-qbittorrent
+    external: true
+  prowlarr-config:
+    name: arr-config-prowlarr
+    external: true
+  sonarr-config:
+    name: arr-config-sonarr
+    external: true
+  radarr-config:
+    name: arr-config-radarr
+    external: true
+  bazarr-config:
+    name: arr-config-bazarr
+    external: true
+  jellyseerr-config:
+    name: arr-config-jellyseerr
+    external: true
+  jellyfin-config:
+    name: arr-config-jellyfin
+    external: true
+  plex-config:
+    name: arr-config-plex
+    external: true
+  dispatcharr-data:
+    name: arr-config-dispatcharr-data
+    external: true
+  dispatcharr-postgres:
+    name: arr-config-dispatcharr-postgres
+    external: true
+  dispatcharr-redis:
+    name: arr-config-dispatcharr-redis
+    external: true

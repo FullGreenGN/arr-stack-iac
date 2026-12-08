@@ -1,0 +1,55 @@
+---
+- name: Deploy Arr stack
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    media_server: jellyfin
+    stack_state: present
+    tailscale_enabled: false
+  tasks:
+    - name: Validate deployment selection
+      ansible.builtin.assert:
+        that:
+          - media_server in ['jellyfin', 'plex']
+          - stack_state in ['present', 'absent']
+          - tailscale_enabled is boolean
+        fail_msg: "media_server must be jellyfin or plex, and stack_state must be present or absent."
+
+    - name: Check that the local environment file exists
+      ansible.builtin.stat:
+        path: "{{ playbook_dir }}/../.env"
+      register: local_env
+      when: stack_state == 'present'
+
+    - name: Require VPN settings before deployment
+      ansible.builtin.assert:
+        that:
+          - local_env.stat.exists
+        fail_msg: "Copy .env.example to .env and configure your VPN's WireGuard settings first."
+      when: stack_state == 'present'
+
+    - name: Read deployment environment
+      ansible.builtin.set_fact:
+        local_env_text: "{{ lookup('ansible.builtin.file', playbook_dir + '/../.env') }}"
+      when: stack_state == 'present'
+
+    - name: Reject placeholder WireGuard settings
+      ansible.builtin.assert:
+        that:
+          - "'WIREGUARD_PRIVATE_KEY=replace-me' not in local_env_text"
+          - "'WIREGUARD_ADDRESSES=10.0.0.2/32' not in local_env_text"
+          - "'WIREGUARD_ENDPOINT_IP=replace-me' not in local_env_text"
+          - "'WIREGUARD_PUBLIC_KEY=replace-me' not in local_env_text"
+        fail_msg: "Fill in all WireGuard settings in .env before deployment."
+      when: stack_state == 'present'
+
+    - name: Start or remove the Compose stack
+      community.docker.docker_compose_v2:
+        project_src: "{{ playbook_dir }}/.."
+        project_name: arr-stack
+        files:
+          - docker-compose.yml
+        profiles:
+          "{{ (['jellyfin', 'plex'] if stack_state == 'absent' else [media_server]) + (['tailnet'] if tailscale_enabled or stack_state == 'absent' else []) }}"
+        state: "{{ stack_state }}"

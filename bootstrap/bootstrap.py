@@ -142,6 +142,30 @@ def get_uuid(base_url, path, slug):
     raise RuntimeError(f"Authentik flow not found: {slug}")
 
 
+def wait_for_authentik_flows(base_url, attempts=60):
+    flows = {
+        "authorization": "default-provider-authorization-implicit-consent",
+        "invalidation": "default-invalidation-flow",
+        "authentication": "default-authentication-flow",
+        "enrollment": "default-source-enrollment",
+    }
+    for attempt in range(attempts):
+        try:
+            return {
+                name: get_uuid(base_url, "/api/v3/flows/instances/", slug)
+                for name, slug in flows.items()
+            }
+        except RuntimeError as exc:
+            if not str(exc).startswith("Authentik flow not found:"):
+                raise
+            if attempt + 1 == attempts:
+                break
+            if attempt % 10 == 0:
+                print("Authentik: waiting for default flows")
+            time.sleep(2)
+    raise RuntimeError(f"Authentik default flows did not become available after {attempts * 2} seconds")
+
+
 def configure_authentik():
     if not AUTHENTIK_TOKEN:
         print("Authentik: bootstrap token not configured; skipping API automation")
@@ -149,10 +173,11 @@ def configure_authentik():
     base_url = "http://authentik-server:9000"
     wait_http(f"{base_url}/-/health/live/", "Authentik")
     try:
-        authorization_flow = get_uuid(base_url, "/api/v3/flows/instances/", "default-provider-authorization-implicit-consent")
-        invalidation_flow = get_uuid(base_url, "/api/v3/flows/instances/", "default-invalidation-flow")
-        authentication_flow = get_uuid(base_url, "/api/v3/flows/instances/", "default-authentication-flow")
-        enrollment_flow = get_uuid(base_url, "/api/v3/flows/instances/", "default-source-enrollment")
+        flows = wait_for_authentik_flows(base_url)
+        authorization_flow = flows["authorization"]
+        invalidation_flow = flows["invalidation"]
+        authentication_flow = flows["authentication"]
+        enrollment_flow = flows["enrollment"]
 
         providers = request_json("GET", f"{base_url}/api/v3/providers/proxy/", headers=authentik_headers())
         provider_items = providers.get("results", providers)
@@ -332,7 +357,8 @@ def configure_authentik():
         else:
             print("Authentik Discord source: credentials not configured")
     except Exception as exc:
-        print(f"Authentik automation skipped: {exc}")
+        print(f"Authentik automation failed: {exc}")
+        raise RuntimeError("Authentik automation failed") from exc
 
 
 def configure_arr():

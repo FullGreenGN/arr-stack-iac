@@ -1,8 +1,9 @@
 MEDIA_SERVER ?= jellyfin
 TOFU_DIR := tofu/local-docker
+PROXMOX_TOFU_DIR := tofu/proxmox
 PYTHON ?= python3
 
-.PHONY: env doctor prepare-data bootstrap init apply deploy up tailnet-up test backup down destroy
+.PHONY: env doctor prepare-data bootstrap init apply deploy up tailnet-up proxmox-init proxmox-plan proxmox-apply proxmox-deploy proxmox-up proxmox-destroy test backup down destroy
 
 env:
 	@test -f .env || cp .env.example .env
@@ -45,10 +46,53 @@ up: prepare-data apply deploy
 tailnet-up: apply
 	MEDIA_SERVER=$(MEDIA_SERVER) ansible-playbook ansible/site.yml -e '{"media_server":"$(MEDIA_SERVER)","tailscale_enabled":true}'
 
+proxmox-init:
+	tofu -chdir=$(PROXMOX_TOFU_DIR) init
+
+proxmox-plan: proxmox-init
+	@test -f .env || { echo ".env: missing (run 'make env')"; exit 1; }
+	@test -f $(PROXMOX_TOFU_DIR)/terraform.tfvars || { echo "Proxmox settings missing; copy tofu/proxmox/terraform.tfvars.example to tofu/proxmox/terraform.tfvars and edit it"; exit 1; }
+	@set -a; . ./.env; set +a; \
+	test -n "$$PROXMOX_API_TOKEN" || { echo "PROXMOX_API_TOKEN is required in .env"; exit 1; }; \
+	TF_VAR_proxmox_api_token="$$PROXMOX_API_TOKEN" tofu -chdir=$(PROXMOX_TOFU_DIR) plan -var-file=terraform.tfvars
+
+proxmox-apply: proxmox-init
+	@test -f .env || { echo ".env: missing (run 'make env')"; exit 1; }
+	@test -f $(PROXMOX_TOFU_DIR)/terraform.tfvars || { echo "Proxmox settings missing; copy tofu/proxmox/terraform.tfvars.example to tofu/proxmox/terraform.tfvars and edit it"; exit 1; }
+	@set -a; . ./.env; set +a; \
+	test -n "$$PROXMOX_API_TOKEN" || { echo "PROXMOX_API_TOKEN is required in .env"; exit 1; }; \
+	TF_VAR_proxmox_api_token="$$PROXMOX_API_TOKEN" tofu -chdir=$(PROXMOX_TOFU_DIR) apply -var-file=terraform.tfvars
+
+proxmox-deploy:
+	@test -f .env || { echo ".env: missing (run 'make env')"; exit 1; }
+	@set -a; . ./.env; set +a; \
+	test -n "$$PROXMOX_DATA_ROOT" || { echo "PROXMOX_DATA_ROOT is required in .env"; exit 1; }; \
+	test -n "$$PROXMOX_MEDIA_ROOT" || { echo "PROXMOX_MEDIA_ROOT is required in .env"; exit 1; }; \
+	vm_ip=$$(tofu -chdir=$(PROXMOX_TOFU_DIR) output -raw vm_ipv4) || exit 1; \
+	vm_user=$$(tofu -chdir=$(PROXMOX_TOFU_DIR) output -raw ssh_username) || exit 1; \
+	ssh_key=$$(tofu -chdir=$(PROXMOX_TOFU_DIR) output -raw ssh_private_key_path) || exit 1; \
+	test -r "$$ssh_key" || { echo "SSH private key is not readable: $$ssh_key"; exit 1; }; \
+	MEDIA_SERVER=$(MEDIA_SERVER) ansible-playbook -i "arr_stack," ansible/proxmox.yml \
+		-e "ansible_host=$$vm_ip media_server=$(MEDIA_SERVER) ansible_user=$$vm_user ansible_ssh_private_key_file=$$ssh_key arr_stack_data_root=$$PROXMOX_DATA_ROOT arr_stack_media_root=$$PROXMOX_MEDIA_ROOT"
+
+proxmox-up: proxmox-apply
+	$(MAKE) proxmox-deploy
+
+proxmox-destroy: proxmox-init
+	@test -f .env || { echo ".env: missing (run 'make env')"; exit 1; }
+	@test -f $(PROXMOX_TOFU_DIR)/terraform.tfvars || { echo "Proxmox settings missing; copy tofu/proxmox/terraform.tfvars.example to tofu/proxmox/terraform.tfvars and edit it"; exit 1; }
+	@set -a; . ./.env; set +a; \
+	test -n "$$PROXMOX_API_TOKEN" || { echo "PROXMOX_API_TOKEN is required in .env"; exit 1; }; \
+	TF_VAR_proxmox_api_token="$$PROXMOX_API_TOKEN" tofu -chdir=$(PROXMOX_TOFU_DIR) destroy -var-file=terraform.tfvars
+
 test:
 	tofu -chdir=$(TOFU_DIR) fmt -check
 	tofu -chdir=$(TOFU_DIR) validate
+	tofu -chdir=$(PROXMOX_TOFU_DIR) fmt -check
+	tofu -chdir=$(PROXMOX_TOFU_DIR) init -backend=false -input=false
+	tofu -chdir=$(PROXMOX_TOFU_DIR) validate
 	ansible-playbook --syntax-check ansible/site.yml
+	ansible-playbook --syntax-check ansible/proxmox.yml -i arr_stack,
 	docker compose --env-file .env.example --profile jellyfin --profile plex --profile tailnet config --quiet
 	$(PYTHON) -m py_compile bootstrap/bootstrap.py
 	$(PYTHON) -m unittest discover -s tests

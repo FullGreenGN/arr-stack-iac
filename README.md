@@ -1,8 +1,8 @@
 # Arr stack with OpenTofu and Ansible
 
-A local-first media automation stack. OpenTofu creates the Docker network and
-persistent volumes; Ansible deploys the applications with Docker Compose. The
-default target is a Mac running Docker Desktop.
+A local-first media automation stack. OpenTofu creates local Docker resources
+or provisions a Proxmox cloud-init VM; Ansible deploys the applications with
+Docker Compose. The default target is a Mac running Docker Desktop.
 
 ## Included services
 
@@ -190,6 +190,10 @@ Jellyfin is the default selection for `make down`; pass
 | `make apply` | Create the Docker network and persistent volumes |
 | `make up` | Apply infrastructure and deploy the local stack |
 | `make tailnet-up` | Deploy with the Tailscale profile enabled |
+| `make proxmox-init` | Initialize the separate Proxmox OpenTofu root |
+| `make proxmox-plan` | Review the Proxmox VM/template changes |
+| `make proxmox-up` | Provision the VM, install Docker, and deploy remotely |
+| `make proxmox-destroy` | Remove the Proxmox VM and cloud-init template |
 | `make test` | Validate OpenTofu, Ansible syntax, and Compose configuration |
 | `make backup` | Archive each existing persistent Docker volume to `arr-backups/` |
 | `make bootstrap` | Rerun the idempotent cross-service and Authentik bootstrap |
@@ -206,8 +210,47 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for pull request guidance and validation
 steps. Please report security issues privately as described in
 [SECURITY.md](SECURITY.md).
 
-## Extending to another host
+## Proxmox deployment
 
-Add a separate OpenTofu root for the target platform (for example, Proxmox)
-and keep its state separate from the local Docker lab. Ansible can install
-Docker on the provisioned Linux host and deploy the same Compose project.
+The Proxmox target uses a separate OpenTofu root and state from the local Docker
+deployment. It downloads the official Debian 13 cloud image, creates a reusable
+cloud-init template, clones a statically addressed VM, installs Docker over
+SSH, and deploys the same Compose stack. The Debian image checksum is verified
+by OpenTofu.
+
+1. Copy `tofu/proxmox/terraform.tfvars.example` to
+   `tofu/proxmox/terraform.tfvars` and set your Proxmox API endpoint and node,
+   available image/VM datastores, bridge, unused static IPv4 address/prefix,
+   gateway, and SSH public/private key paths. This file is git-ignored.
+2. Set `PROXMOX_API_TOKEN` in `.env` to a least-privilege Proxmox API token.
+   The token is passed to OpenTofu through the environment and should not be
+   written into the tfvars file. The provider also needs SSH-agent access to
+   the Proxmox node for image import operations; load the appropriate key with
+   `ssh-add`.
+3. If media lives on NAS or another attached storage, mount it on the VM host
+   path first and set `PROXMOX_MEDIA_ROOT` in `.env` to that mount. By default,
+   downloads and media share `/srv/arr-stack/data` on the VM's system disk;
+   keeping them on the same filesystem enables hardlinks.
+4. Before deployment, set `DOMAIN` in `.env` to a domain that your clients can
+   resolve to the VM's static address. Proxmox deployment binds Traefik's HTTP
+   and HTTPS ports to that VM address, making them reachable from the LAN; use
+   appropriate network/firewall controls. For trusted HTTPS on a real domain,
+   configure the DNS provider and API token described above.
+5. Run:
+
+   ```sh
+   make env
+   make proxmox-init
+   make proxmox-plan
+   make proxmox-up
+   ```
+
+`make proxmox-up` prompts before applying infrastructure, then uses Ansible to
+install Docker Engine and deploy the stack. Adjust `vm_cpu_cores`,
+`vm_memory_mb`, `vm_disk_gb`, VM IDs, cloud-init network values, and storage
+IDs in `terraform.tfvars` for your host. Ensure the static address is unused or
+reserved outside the DHCP pool. `make proxmox-destroy` also prompts before
+removing the VM and template; back up application data first.
+
+The Proxmox VM is an independent deployment target: its Docker volumes and
+OpenTofu state are not shared with the local Docker deployment.

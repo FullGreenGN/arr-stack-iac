@@ -1,0 +1,23 @@
+proxmox_endpoint = "https://proxmox.example.com:8006"
+proxmox_node     = "pve"
+
+# Match these storage IDs to your Proxmox installation.
+image_datastore = "local"
+vm_datastore    = "local-lvm"
+network_bridge  = "vmbr0"
+
+# Choose an unused address outside the DHCP pool, or reserve it in your router.
+vm_ipv4_cidr    = "192.168.1.50/24"
+vm_ipv4_gateway = "192.168.1.1"
+dns_servers     = ["192.168.1.1"]
+
+# Set these paths if your SSH key uses a different filename.
+vm_ssh_public_key_path  = "~/.ssh/id_ed25519.pub"
+vm_ssh_private_key_path = "~/.ssh/id_ed25519"
+
+# Adjust resources and IDs for your Proxmox node.
+vm_cpu_cores = 4
+vm_memory_mb = 8192
+vm_disk_gb   = 64
+template_vm_id = 9000
+vm_id          = 9001

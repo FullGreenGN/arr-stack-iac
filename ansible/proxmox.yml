@@ -1,0 +1,205 @@
+---
+- name: Install Docker and deploy Arr stack on Proxmox VM
+  hosts: arr_stack
+  become: true
+  gather_facts: false
+  vars:
+    media_server: jellyfin
+    tailscale_enabled: false
+    arr_stack_remote_dir: /opt/arr-stack
+    arr_stack_data_root: /srv/arr-stack/data
+    arr_stack_media_root: /srv/arr-stack/data/media
+    arr_stack_config_volumes:
+      - traefik-acme
+      - tailscale
+      - authentik-postgres
+      - authentik-redis
+      - authentik-media
+      - authentik-templates
+      - gluetun
+      - qbittorrent
+      - prowlarr
+      - sonarr
+      - radarr
+      - bazarr
+      - jellyseerr
+      - jellyfin
+      - plex
+      - dispatcharr-data
+      - dispatcharr-postgres
+      - dispatcharr-redis
+  tasks:
+    - name: Validate deployment selection and remote paths
+      ansible.builtin.assert:
+        that:
+          - media_server in ['jellyfin', 'plex']
+          - tailscale_enabled is boolean
+          - arr_stack_data_root is match('^/')
+          - arr_stack_media_root is match('^/')
+        fail_msg: "Choose jellyfin or plex and set absolute remote data/media paths."
+
+    - name: Check that the local environment file exists
+      ansible.builtin.stat:
+        path: "{{ playbook_dir }}/../.env"
+      delegate_to: localhost
+      become: false
+      register: local_env
+
+    - name: Require local deployment environment
+      ansible.builtin.assert:
+        that:
+          - local_env.stat.exists
+        fail_msg: "Copy .env.example to .env and configure required secrets before deploying."
+
+    - name: Read local deployment environment
+      ansible.builtin.set_fact:
+        local_env_text: "{{ lookup('ansible.builtin.file', playbook_dir + '/../.env') }}"
+      no_log: true
+
+    - name: Reject placeholder VPN settings before changing the VM
+      ansible.builtin.assert:
+        that:
+          - "'WIREGUARD_PRIVATE_KEY=replace-me' not in local_env_text"
+          - "'WIREGUARD_ADDRESSES=10.0.0.2/32' not in local_env_text"
+          - "'WIREGUARD_ENDPOINT_IP=replace-me' not in local_env_text"
+          - "'WIREGUARD_PUBLIC_KEY=replace-me' not in local_env_text"
+        fail_msg: "Fill in all WireGuard settings in .env before deployment."
+
+    - name: Wait for cloud-init SSH to become available
+      ansible.builtin.wait_for_connection:
+        timeout: 900
+        sleep: 10
+
+    - name: Gather remote system information
+      ansible.builtin.setup:
+
+    - name: Require Debian for the supported Docker installation path
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == 'Debian'
+        fail_msg: "The automated Proxmox deployment currently supports the Debian cloud-image VM."
+
+    - name: Install Docker repository prerequisites
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - curl
+          - python3-debian
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Create directory for Docker's signing key
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Install Docker repository signing key
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/debian/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+
+    - name: Add the official Docker apt repository
+      ansible.builtin.deb822_repository:
+        name: docker
+        types: deb
+        uris: https://download.docker.com/linux/debian
+        suites: "{{ ansible_distribution_release }}"
+        components: stable
+        architectures: amd64
+        signed_by: /etc/apt/keyrings/docker.asc
+        state: present
+
+    - name: Install Docker Engine, Compose plugin, and Docker SDK
+      ansible.builtin.apt:
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+          - python3-docker
+        state: present
+        update_cache: true
+
+    - name: Enable and start Docker
+      ansible.builtin.service:
+        name: docker
+        state: started
+        enabled: true
+
+    - name: Create remote stack and media directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - "{{ arr_stack_remote_dir }}"
+        - "{{ arr_stack_data_root }}/torrents"
+        - "{{ arr_stack_media_root }}/tv"
+        - "{{ arr_stack_media_root }}/movies"
+
+    - name: Copy Docker Compose configuration to the VM
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../docker-compose.yml"
+        dest: "{{ arr_stack_remote_dir }}/docker-compose.yml"
+        mode: "0644"
+
+    - name: Copy bootstrap scripts to the VM
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../bootstrap/"
+        dest: "{{ arr_stack_remote_dir }}/bootstrap/"
+        mode: preserve
+
+    - name: Copy private local environment to the VM
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../.env"
+        dest: "{{ arr_stack_remote_dir }}/.env"
+        mode: "0600"
+      no_log: true
+
+    - name: Set remote data path in the private environment file
+      ansible.builtin.lineinfile:
+        path: "{{ arr_stack_remote_dir }}/.env"
+        regexp: "^DATA_ROOT="
+        line: "DATA_ROOT={{ arr_stack_data_root }}"
+        mode: "0600"
+      no_log: true
+
+    - name: Set remote media path in the private environment file
+      ansible.builtin.lineinfile:
+        path: "{{ arr_stack_remote_dir }}/.env"
+        regexp: "^MEDIA_ROOT="
+        line: "MEDIA_ROOT={{ arr_stack_media_root }}"
+        mode: "0600"
+      no_log: true
+
+    - name: Bind Traefik to the VM's configured LAN address
+      ansible.builtin.lineinfile:
+        path: "{{ arr_stack_remote_dir }}/.env"
+        regexp: "^TRAEFIK_BIND_IP="
+        line: "TRAEFIK_BIND_IP={{ ansible_host }}"
+        mode: "0600"
+      no_log: true
+
+    - name: Create the external Arr Docker network
+      community.docker.docker_network:
+        name: arr-stack
+        state: present
+
+    - name: Create persistent Docker volumes used by Compose
+      community.docker.docker_volume:
+        name: "arr-config-{{ item }}"
+        state: present
+      loop: "{{ arr_stack_config_volumes }}"
+
+    - name: Start the Arr stack
+      community.docker.docker_compose_v2:
+        project_src: "{{ arr_stack_remote_dir }}"
+        project_name: arr-stack
+        files:
+          - docker-compose.yml
+        profiles: "{{ [media_server] + (['tailnet'] if tailscale_enabled else []) }}"
+        state: present
